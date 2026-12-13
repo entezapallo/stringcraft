@@ -1,0 +1,387 @@
+# =============================================================================
+# specs-stringcraft.yaml — v2.0 (post-review)
+#
+# Cambios respecto a v1:
+#   [S1] Ley de kinds reformulada + campo `terminal` en kinds.
+#   [S2] Herencia de metadatos vía template; `compare` eliminado del contrato.
+#   [S3] `base_variants` definidos como transformación PRE-pipeline con check
+#        de composición en Compile.
+#   [S4] `identity` registrada como system_primitive polimórfica.
+#   [S5] Precondiciones viven en el template; las instancias solo añaden.
+#   [M1] Recetas bio sin lowercase destructivo; tablas con `alphabet`.
+#   [M2] `find_windows` fija `position_unit: rune`.
+#   [M3] Nueva action `to_ascii` para recetas byte-mode.
+#   [M4] Criterio de `cacheable` unificado; fichas revisadas.
+#   [M5] `tokenize_skipgrams` declara `unit`.
+#   [M6] Ejecución params prohibidos en default_params; `runtime_defaults`.
+#   [N1] Nuevo tipo derivado `token_stream` + `classify_atoms` + `requires_class`.
+#   [N2] Sub-kind `similarity_unbounded` para aligners.
+# =============================================================================
+
+meta:
+  name: stringcraft
+  version: 2.0.0
+  spec_of: orquestador de pipelines de texto (Action / Engine / Machine)
+  validation_layers: [Compile, Runtime, Verify]
+
+# -----------------------------------------------------------------------------
+# 1. ARQUITECTURA
+# -----------------------------------------------------------------------------
+architecture:
+  action:  # transformación determinista y pura sobre un kind de entrada
+  engine:  # algoritmo de comparación/scoring registrado, con template
+  machine: # orquestación declarativa de una base + engine + política de reducción
+  ley_1: Las actions son puras, deterministas y tipadas por kinds.
+  ley_2: Las machines son agnósticas al engine; solo declaran `requires`.
+  ley_3: Todo desacuerdo de firma/precondición detectable es error en Compile,
+         no en Runtime. Runtime solo ve errores de DATO (i,j).
+  ley_4: Todo kind no-terminal tiene al menos un engine consumidor.
+         Un kind es terminal ssi ninguna action lo produce como salida de
+         pipeline (solo como salida final hacia el host).     # [S1]
+
+# -----------------------------------------------------------------------------
+# 2. KINDS
+# -----------------------------------------------------------------------------
+kinds:                                        # [S1] terminal explícito
+  string:
+    terminal: true
+    doc: texto crudo, unidad canónica = rune
+  bool:
+    terminal: true
+    doc: salida de machines de decisión (contains, etc.) — host-only
+  string_list:
+    terminal: true
+    doc: listas de strings para el host (split, etc.)
+  token_list:
+    terminal: false
+    doc: lista de átomos simples; identidad por igualdad de átomo
+  token_stream:                               # [N1] nuevo: tokens con clase
+    terminal: false
+    doc: tokens con metadatos de dominio (rune canónico + class + raw)
+  histogram:
+    terminal: false
+    doc: par (key, count)
+
+# -----------------------------------------------------------------------------
+# 3. ACTIONS
+# -----------------------------------------------------------------------------
+# Reglas:
+#   - Firma: {in: kind, out: kind}.
+#   - cacheable (criterio unificado [M4]): true ssi la action es determinista,
+#     pura y su costo supera al del hash de la cache key (input). Actions O(n)
+#     triviales (strip, replace) van a false porque el hash no amortiza.
+#   - classification: system_primitive exime del catálogo de dominio, no cuenta
+#     para cobertura de kinds y no es sobreescrible por extensiones.  # [S4]
+#   - Las actions pueden declarar `output_class` cuando emiten token_stream. [N1]
+
+actions:
+  identity:                                   # [S4] primitiva polimórfica
+    signature: {in: T, out: T}
+    classification: system_primitive
+    cacheable: true
+    doc: no-op tipado; reservada para composición de base_variants
+
+  # --- normalización -------------------------------------------------------
+  normalize_text:
+    signature: {in: string, out: string}
+    params: {lowercase: bool, strip_accents: bool, collapse_ws: bool}
+    cacheable: true
+    doc: normalización léxica; para dominios bio usar lowercase:false
+  to_ascii:                                   # [M3]
+    signature: {in: string, out: string}
+    params: {strategy: enum[transliterate, drop]}
+    cacheable: true
+    doc: garantiza salida ASCII; requisito de byte-mode en tokenizers
+
+  # --- segmentación --------------------------------------------------------
+  split:
+    signature: {in: string, out: string_list}
+    params: {delimiter: string}
+    cacheable: true
+  tokenize_atoms:
+    signature: {in: string, out: token_list}
+    params: {atom: enum[rune, residue]}
+    cacheable: true
+  tokenize_words:
+    signature: {in: string, out: token_list}
+    params: {lowercase: bool}
+    cacheable: true
+  tokenize_ngrams:
+    signature: {in: string, out: token_list}
+    params: {n: int, unit: enum[rune, word, sentence]}
+    cacheable: true
+  tokenize_skipgrams:                         # [M5]
+    signature: {in: string, out: token_list}
+    params: {n: int, skip: int, unit: enum[rune, word]}
+    cacheable: true
+  tokenize_random:
+    signature: {in: string, out: token_list}
+    params: {n: int, k: int, unit: enum[rune, word], seed: int}
+    cacheable: true
+
+  # --- clasificación de dominio ---------------------------------------------
+  classify_atoms:                             # [N1]
+    signature: {in: token_list, out: token_stream}
+    params: {domain: enum[dna, protein, text]}
+    cacheable: true
+    doc: >
+      Enriquece cada átomo con {rune canónico, class, raw}. La canonicidad
+      depende del dominio (protein/dna -> uppercase; text -> según params
+      heredados del pipeline). Precondición de dominio: los átomos deben
+      pertenecer al alfabeto del dominio; violación = error runtime (i,j).
+  map_runes:
+    signature: {in: string, out: string}
+    params: {lut: table_ref, strict: bool}
+    cacheable: true
+    doc: LUT rune->rune; strict falla en runtime si el rune falta
+
+  # --- filtros / edición ----------------------------------------------------
+  filter_stopwords:
+    signature: {in: token_list, out: token_list}
+    params: {lexicon: resource}
+    cacheable: true
+  stem_tokens:
+    signature: {in: token_list, out: token_list}
+    params: {algorithm: enum[porter, light]}
+    cacheable: true
+  strip_chars:
+    signature: {in: string, out: string}
+    params: {chars: string}
+    cacheable: false   # [M4] cuesta menos que el hash de su key
+  replace:
+    signature: {in: string, out: string}
+    params: {from: string, to: string}
+    cacheable: false
+  dedupe_tokens:
+    signature: {in: token_list, out: token_list}
+    params: {preserve_order: bool}
+    cacheable: true
+  sort_tokens:
+    signature: {in: token_list, out: token_list}
+    params: {order: enum[asc, desc]}
+    cacheable: true   # [M4] O(n log n) amortiza el hash
+
+  # --- búsqueda / decisión --------------------------------------------------
+  find_windows:
+    signature: {in: string, out: string_list}
+    params: {mask: string, window: "auto|int"}
+    position_unit: rune                        # [M2] normativo
+    doc: >
+      window en runes; auto = max rune_len de las variantes de máscara.
+      position (en el output de la machine) es offset base-0 en RUNES sobre
+      el string de entrada. Caso dorado multibyte obligatorio en Verify.
+  contains:
+    signature: {in: string, out: bool}
+    params: {needle: string}
+    cacheable: true
+
+# -----------------------------------------------------------------------------
+# 4. ENGINES
+# -----------------------------------------------------------------------------
+# Contrato de registro (v2, [S2]):
+#   TODO engine declara: id · template (o input_kind/score_kind directos).
+#   Un engine instanciado HEREDA kind, input_kind, score_kind y precondiciones
+#   de su template, salvo redeclaración. Herencia es aditiva en precondiciones
+#   (una instancia no puede quitar).                                  # [S2][S5]
+#   `compare` eliminado del contrato: los AtomScorers son internos al template.
+
+templates:
+  dp_align:                                   # [S2] porta lo que faltaba
+    kind: aligner
+    input_kind: token_stream                  # [N1] exige clasificación
+    score_kind: similarity_unbounded          # [N2]
+    requires_class: aminoacid                 # [N1] check en Compile
+    preconditions: [non_empty]
+    symmetric_table: true
+    doc: programación dinámica de alineación; score SIN cota superior
+
+  pos:
+    input_kind: token_stream
+    score_kind: similarity
+    preconditions: [equal_length]             # [S5] vive aquí, no en instancias
+    params: {weight: enum[strict, mean]}
+    doc: comparación posicional índice-a-índice
+
+  jw:
+    input_kind: token_stream
+    score_kind: similarity
+    preconditions: []
+    doc: Jaro-Winkler directo; asume T=rune (AtomScorer = igualdad de runes)
+
+  set_similarity:
+    input_kind: token_list
+    score_kind: similarity
+    preconditions: []
+    doc: comparación por conjuntos sobre token_list
+
+  kmer:
+    input_kind: string
+    score_kind: similarity
+    preconditions: [ascii_only_if_byte_mode]
+    params: {k: int, unit: enum[byte, rune]}
+
+  consensus:
+    input_kind: token_stream
+    score_kind: none
+    preconditions: []
+    doc: agregador; no produce score, produce consenso
+
+engines:
+  hamming_strict:
+    template: pos
+    params: {weight: strict}
+  hamming_ambiguo:
+    template: pos
+    params: {weight: mean}
+    extra: {ambiguity_lut: iupac_wildcard}     # resuelto vía token_stream
+    note: >
+      La ambigüedad IUPAC es atributo del token (class: ambiguity,
+      expands_to) producido por classify_atoms(dna); ya no es LUT paralela
+      desincronizable con el casing del input.
+  jaro_winkler:
+    template: jw
+  jaccard:
+    template: set_similarity
+  kmer_spectrum:
+    template: kmer
+  nw_blosum62:
+    template: dp_align                        # hereda kind: aligner,
+    params:                                   # score_kind, requires_class [S2]
+      substitution_matrix: blosum62           # tabla con `alphabet` declarado [M1]
+      gap: -8
+  sw_local:
+    template: dp_align
+    params: {mode: local, substitution_matrix: blosum62, gap: -8}
+  consensus_pairwise:
+    template: consensus
+    requires: aligner                          # validable: dp_align.kind=aligner
+  consensus_majority:
+    template: consensus
+
+# Recursos tabulares: TODO table_ref declara alphabet (verificado por Verify
+# con caso dorado que recorre TODO el alfabeto).                       [M1]
+tables:
+  blosum62:
+    alphabet: "ARNDCQEGHILKMFPSTWYV"
+    symmetric: true
+  iupac_wildcard:
+    alphabet: "ACGTURYSWKMBDHVN"
+    semantics: ambiguity                        # migrado a token_stream [N1]
+
+# -----------------------------------------------------------------------------
+# 5. MACHINES
+# -----------------------------------------------------------------------------
+machines:
+  search_and_rank:
+    base:
+      input: string
+      actions: [normalize_text{lowercase:false}, tokenize_atoms{atom:rune}]  # [M1]
+      output: token_stream
+    base_variants_stage: pre_pipeline          # [S3] ver regla global
+    engine: jaro_winkler
+    reduction: rank_top{k}
+  cluster_strings:
+    base:
+      input: string
+      actions: [normalize_text{lowercase:false}, tokenize_atoms]
+      output: token_stream
+    base_variants_stage: pre_pipeline
+    engine: hamming_ambiguo
+    reduction: greedy_pairing{threshold}
+  align_and_consense:
+    base:
+      input: string
+      actions: [tokenize_atoms{atom:residue}, classify_atoms{domain:protein}] # [N1]
+      output: token_stream
+    base_variants_stage: pre_pipeline
+    engine: nw_blosum62
+    requires: aligner
+    reduction: consensus_pairwise
+
+# Reglas de máquina:
+machine_rules:
+  base_variants: |
+    [S3] Las base_variants se aplican sobre el INPUT CRUDO, en orden,
+    ANTES de ejecutar la base. Composición exigida en Compile:
+    compose(variant_1, ..., variant_n, base) debe tipar, i.e. la salida de
+    la última variante debe igualar base.input. Las variantes operan en el
+    dominio del string crudo; no existe post_variants (YAGNI).
+  execution_params: |
+    [M6] Los params de ejecución (workers, timeouts, memoria) NO pueden
+    declararse en default_params. Compile rechaza la mezcla contra una lista
+    cerrada. Defaults por instancia van en `runtime_defaults`, excluidos del
+    hash de cache key.
+  cache_key: hash(base_id, base_variants, engine_id, hash(params))
+    # runtime_defaults explícitamente EXCLUIDO [M6]
+  error_model: |
+    Compile: firma, requires_class, requires, composición de base_variants,
+    herencia de template, lista cerrada de execution params, kinds no
+    terminales con consumidor.
+    Runtime (dato): precondiciones (equal_length, non_empty, ascii,
+    alfabeto de dominio, strict LUT) — siempre con (i,j).
+    Verify: casos dorados, incl. uno por tabla que recorre su alphabet [M1]
+    y uno multibyte para find_windows [M2].
+
+# -----------------------------------------------------------------------------
+# 6. INSTANCIAS DE REFERENCIA (ETL / NLP / bio)
+# -----------------------------------------------------------------------------
+instances:
+  dedup_reads_ambiguos:                        # bio
+    base:
+      input: string
+      actions: [tokenize_atoms{atom:residue}, classify_atoms{domain:dna}]  # [M1] sin normalize_text destructivo
+      output: token_stream
+    base_variants: [identity]
+    engine: hamming_ambiguo
+    reduction: greedy_pairing{threshold: 0.85}
+    runtime_defaults: {workers: 4}             # [M6] fuera de default_params
+
+  both_strand_dna_search:                      # bio
+    base:
+      input: string
+      actions: [tokenize_atoms{atom:residue}, classify_atoms{domain:dna}]
+      output: token_stream
+    base_variants: [identity, reverse_complement]   # pre-pipeline, string->string [S3]
+    engine: jaro_winkler
+    reduction: rank_top{k: 10}
+    note: reverse_complement es action registrada del dominio bio (string->string);
+          compose() tipa porque base.input=string.  # cierra el bug v1
+
+  align_blosum:                                # bio — casing corregido [M1]
+    base:
+      input: string
+      actions: [tokenize_atoms{atom:residue}, classify_atoms{domain:protein}]
+      output: token_stream
+    base_variants: [identity]
+    engine: nw_blosum62                        # uppercase garantizado por classify_atoms
+    requires: aligner
+    reduction: consensus_pairwise
+
+  kmer_spectrum_cluster:                       # ETL — ASCII garantizado [M3]
+    base:
+      input: string
+      actions: [to_ascii{strategy:transliterate}, tokenize_atoms{atom:rune}]
+      output: token_list
+    base_variants: [identity]
+    engine: kmer_spectrum
+    reduction: rank_top{k: 50}
+
+  fuzzy_dedup_nlp:                             # NLP
+    base:
+      input: string
+      actions: [normalize_text, tokenize_words, filter_stopwords, stem_tokens]
+      output: token_list
+    base_variants: [identity]
+    engine: jaccard
+    reduction: greedy_pairing{threshold: 0.9}
+
+# -----------------------------------------------------------------------------
+# 7. EJECUCIÓN
+# -----------------------------------------------------------------------------
+execution:
+  context_params: [workers, timeout_ms, memory_mb]   # lista cerrada [M6]
+  policy: reducción en el orden [filter, sort, aggregate]
+  determinism: sin orden de llegada; greedy_pairing es estable por orden de input
+  extension_example:
+    # action map_residue_class + engine blosum90: solo fichas con firma válida;
+    # Compile verifica requires_class sin tocar el core.

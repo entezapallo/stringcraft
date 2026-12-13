@@ -1,0 +1,1181 @@
+# =====================================================================
+# stringcraft — Blueprint v2 (remake)
+# Formato v1: secciones didácticas + catálogos descriptivos.
+# =====================================================================
+
+version: 2
+
+# ================================================================
+# SECCIÓN 1: LÓGICA Y MOTIVACIÓN (Filosofía de Diseño)
+# ================================================================
+#
+# stringcraft NO es una librería de algoritmos.
+# stringcraft es un ORQUESTADOR ESTRUCTURAL de strings.
+#
+# PROPÓSITO DE ESTE DOCUMENTO:
+# Este YAML es el blueprint de PLANIFICACIÓN de la std lib de
+# referencia. NO es el producto final ni una API de usuario: el
+# producto es la lib Go (Registry + contratos + genéricos) con su
+# API tipada. Este documento fija filosofía, vocabulario, contratos
+# y alcance ANTES de escribir código, y queda después como mapa de
+# la referencia. Las instances documentadas acá son las recetas
+# de referencia (demo del breadth), no la configuración del
+# usuario final.
+#
+# Motivación:
+# -----------
+# En la práctica, manipular strings avanzadamente (bioinformática,
+# NLP, búsqueda difusa, ETL) repite siempre el mismo patrón:
+#   1. Transformar los datos (limpiar, normalizar, tokenizar).
+#   2. Medir distancias/similitudes entre pares.
+#   3. Agregar esos resultados (top-k, filtros, clusters, consensos).
+#
+# stringcraft abstrae estos 3 pasos en contratos inmutables:
+#   - Action  → Transformación atómica (con hashlist opcional).
+#   - Engine  → Cálculo puro parametrizado por el tipo de átomo T.
+#   - Machine → Lógica de agregación: recibe BASE y MASK, devuelve
+#               índices con scores.
+#
+# Principios de diseño (las "Leyes"):
+# -----------------------------------
+# 1. ORQUESTADOR, NO ALGORITMOS. Los dominios (bio, NLP, ETL) son
+#    DATOS (tablas) y RECIPES (instancias) — nunca código.
+# 2. SIMETRÍA. El catálogo es una std lib: implementaciones de
+#    referencia construidas con los MISMOS mecanismos públicos de
+#    extensión que tiene el usuario. Actions, engines y machines
+#    del catálogo son TODAS instancias de genéricos documentados.
+#    Referencia, no verdad absoluta. Levenshtein no es especial:
+#    es una instanciación más.
+# 3. MACHINES E-AGNÓSTICAS. Un engine nuevo de cualquier kind
+#    funciona con TODAS las machines `requires: metric` existentes,
+#    sin tocar nada. La reemplazabilidad es estructural.
+# 4. OUTPUT UNIFORME. La salida SIEMPRE trae: score CRUDO, índices
+#    de origen (a_idx, b_idx, variant) y campos opcionales
+#    documentados. No se copian inputs a la salida.
+# 5. FAIL-FAST EN TRES CAPAS.
+#      Compile → violaciones de CONTRATO (se valida una sola vez).
+#      Runtime → violaciones de DATO (siempre con contexto (i,j)).
+#      Verify  → comportamiento vs casos dorados del autor.
+# 6. DETERMINISMO. workers: 1 y workers: N producen output
+#    bit-idéntico. La concurrencia nunca cambia la semántica.
+#
+# Contrato de scores:
+# -------------------
+#   score_kind: distance (menor = mejor) | similarity (mayor = mejor)
+#   normalizer: convierte el score crudo → similitud [0,1].
+#               Opcional por engine. Si un engine no lo declara,
+#               Compile rechaza instancias con norm_score: true.
+#   norm_score: flag de INSTANCIA. true ⇒ ranking y umbral operan
+#               en el espacio normalizado uniforme [0,1] (mayor =
+#               mejor, SIEMPRE). false ⇒ operan sobre el crudo,
+#               interpretado según score_kind.
+#   El output SIEMPRE trae el score crudo; trae "norm" solo si
+#   se pidió. Las Machines jamás preguntan por score_kind: ven
+#   Scorer.Rank (mayor = mejor) y Scorer.Pass (umbral resuelto).
+#
+# Público objetivo:
+# -----------------
+# Desarrolladores que construyen suites de procesamiento de texto
+# (bioinformática, motores de búsqueda, ETLs, NLP) y necesitan una
+# base sólida, testeable y desacoplada sobre la que montar sus
+# pipelines. La lib no impone el dominio: el catálogo es una std
+# lib de referencia, no una verdad absoluta.
+#
+# ================================================================
+
+# ================================================================
+# SECCIÓN 2: KINDS Y TABLAS (los datos antes que el código)
+# ================================================================
+#
+# KINDS (lattice ABIERTO):
+# -------------------------
+# Los kinds son identificadores REGISTRADOS, no una enumeración
+# cerrada. Perfil core:
+#   string · string_list · bool · token_list · histogram
+#
+# Invariante del Registry: todo kind tiene al menos una action
+# productora y al menos un engine consumidor. Cero kinds huérfanos.
+#
+# Regla de caminata del pipeline (convención del perfil core,
+# validada por igualdad de firmas en Compile):
+#
+#   (string → string)* → [tokenizadora] → (token_list → token_list)*
+#   → [token_frequency]
+#
+# El kind TERMINAL del pipeline determina la familia del engine:
+#   termina en token_list ⇒ engine de SECUENCIA (los clásicos)
+#   termina en histogram  ⇒ engine de CONJUNTO (jaccard, cosine...)
+#   termina en kind propio ⇒ engine custom del plugin
+#
+# NOTA IMPORTANTE:
+# El orquestador trata los values como opacos: el kind nunca se
+# materializa fuera de quien lo produce (action) y quien lo
+# consume (engine). Abrir el lattice no abre la superficie de
+# riesgo.
+#
+# TABLAS:
+# -------
+# Acá vive lo específico del dominio: LUTs, matrices de scoring,
+# tablas de merge. Son DATOS, no código. El mismo mecanismo sirve
+# para un reverse complement genético y para un mapeo de dominio
+# propio. Un plugin puede registrar tablas nuevas sin tocar la lib.
+
+tables:
+  dna_complement: { A: T, T: A, C: G, G: C, N: N }
+  rna_complement: { A: U, U: A, C: G, G: C, N: N }
+  dna_to_rna:     { T: U }
+
+  # table_merge exige tabla SIMÉTRICA (Compile la verifica):
+  iupac_merge:
+    A: { A: A, G: R, T: W, C: Y }
+    G: { G: G, T: K, C: S }
+    T: { T: T, C: Y }
+    C: { C: C }
+
+  # Atom scorers como tabla de pares → score (ver SECCIÓN 4):
+  blosum62:
+    A: { A: 4, R: -1, N: -2, D: -2, C: 0 }   # (abreviada)
+  iupac_wildcard:
+    N: { A: 1, C: 1, G: 1, T: 1, N: 1 }      # "N empata con todo"
+    A: { A: 1, N: 1 }
+    C: { C: 1, N: 1 }
+    G: { G: 1, N: 1 }
+    T: { T: 1, N: 1 }
+
+# ================================================================
+# SECCIÓN 3: ACCIONES (Catálogo de Transformaciones Atómicas)
+# ================================================================
+#
+# CONTRATO (Interfaz en Go):
+# type Action func(input any, params Params) (any, error)
+#   - Signature() declara arity (unary | binary | vectorial)
+#     y kinds de entrada/salida. Compile encadena por igualdad
+#     de firmas: out[i] == in[i+1].
+#   - El flag `cacheable` activa la hashlist interna.
+#
+# GENÉRICOS DE ACTIONS (plantillas públicas — Ley de Simetría):
+# -------------------------------------------------------------
+# Igual que los engines instancian templates (SECCIÓN 4) y las
+# machines instancian genéricos (SECCIÓN 5), cada action del
+# catálogo es instancia de un genérico documentado. El usuario
+# crea actions nuevas:
+#   capa 1: parametrizando un genérico (YAML, sin Go)
+#   capa 3: implementando (Go)
+# Algunas pocas son primitivas directas (algoritmo cerrado), como
+# jaro_winkler entre los engines.
+#
+#   map_runes        recorre runes aplicando una política por rune
+#                    (transformar por LUT, filtrar, colapsar,
+#                    dirección reversa)
+#                    → translate_chars, reverse_string,
+#                      reverse_complement, strip_chars, collapse_runs
+#   compose          secuencia DECLARADA de acciones existentes
+#                    → slugify, map_unary
+#   regex_apply      patrón RE2 + política de uso del match
+#                    (reemplazar | extraer | mask preservando largo)
+#                    → regex_replace, redact, tokenize_regex
+#   unicode_form     normalización Unicode + política de marcas
+#                    → unicode_normalize (primitivo),
+#                      normalize_text (la receta del perfil core)
+#   bound_slice      corte y relleno con límites
+#                    (regla de totalidad: nunca fallan por corto)
+#                    → extract_prefix, truncate, pad_to_length
+#   split_by         divide por unidad | delimitador | patrón
+#                    → tokenize_atoms, tokenize_delimiter
+#   window_tokens    ventanas sobre la secuencia de runes
+#                    (consecutivas | con hueco | posiciones del PRNG)
+#                    → tokenize_ngrams, tokenize_skipgrams,
+#                      tokenize_random
+#   aggregate_tokens token_list → histogram con políticas
+#                    → token_frequency
+#   list_ops         transformaciones de lista de tokens
+#                    → sort_tokens, dedupe_tokens
+#   codec            encode/decode reversible
+#                    → transcode
+#   positional_merge merge posicional con tabla simétrica
+#                    → table_merge
+#   scan_affix       escaneo posicional de DOS strings
+#                    → contains, return_substrings
+#
+# HASHLIST (cache) — reglas fijas:
+#   - Scope por Execute: las hashlists viven en el Execution y
+#     MUEREN al terminar la llamada. Cero leaks, cero evicción.
+#   - Key = actionID + hash(params): la misma acción instanciada
+#     con parámetros distintos nunca colisiona.
+#   - Thread-safe (RWMutex): N workers comparten la misma lista.
+#   - tokenize_random cacheable ⇒ seed OBLIGATORIA (Compile):
+#     sin semilla la cache congelaría un resultado arbitrario.
+#
+# PROPIEDADES que cada ficha declara y Compile NO verifica
+# (confianza del autor; Verify las cubre con casos dorados):
+#   idempotencia · involutividad · reversibilidad · totalidad.
+
+actions:
+  # --- UNARIAS string → string (transformadoras) ---
+
+  - id: normalize_text
+    generic: unicode_form
+    description: "Forma canónica: descomponer Unicode, quitar marcas diacríticas, minúsculas, colapsar espacios."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: true                  # <-- hashlist activada: la acción
+                                     #     más repetida del sistema
+    # PROPIEDAD: idempotente — normalize(normalize(x)) == normalize(x).
+    # El orden interno de los pasos es PARTE DEL CONTRATO, no un parámetro.
+    params: { lowercase: true, strip_accents: true, collapse_spaces: true }
+
+  - id: unicode_normalize
+    generic: unicode_form
+    description: "Normalización Unicode pura (NFC | NFD | NFKC | NFKD)."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: true
+    # DISTINCIÓN: el primitivo debajo de normalize_text.
+    # normalize_text cambia semántica visible; esto cambia forma
+    # canónica pura. NFKC = compatibilidad ("①"→"1", "ﬁ"→"fi").
+    params: { mode: NFC }
+
+  - id: case_convert
+    # primitiva directa (algoritmo cerrado, sin genérico)
+    description: "Convierte convención de casing: camel | pascal | snake | kebab | constant | title."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: true
+    # PROPIEDAD: idempotente.
+    # Reglas fijadas: run de mayúsculas = un hump ("APIv2"→"apiv2");
+    # dígitos se conservan ("v2 beta"→"v2_beta").
+    params: { to: snake }
+
+  - id: slugify
+    generic: compose
+    description: "Convierte a slug URL-safe."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: true
+    # COMPOSICIÓN DECLARADA: normalize_text + filtrado [a-z0-9 sep].
+    # Si normalize cambia, slugify hereda. Idempotente.
+    params: { separator: "-", lowercase: true, strip_accents: true, strip_special: true }
+
+  - id: reverse_string
+    generic: map_runes
+    description: "Devuelve el string invertido a nivel RUNE (UTF-8 safe)."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: true
+    # PROPIEDAD: involutiva — reverse(reverse(x)) == x.
+    # map_runes con dirección reversa y política identidad.
+    # Límite FIJADO POR SPEC: grafemas combinados pueden desordenarse.
+    # Si un dominio necesita grafemas, es OTRA acción, no un parámetro.
+    params: {}
+
+  - id: reverse_complement
+    generic: map_runes
+    description: "Complementa cada rune según una LUT y revierte."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: true
+    # map_runes con LUT de complemento + dirección reversa.
+    # PRINCIPIO DE DEGENERACIÓN: lut: null ⇒ LUT vacía ⇒ el
+    # complemento es identidad ⇒ equivale a reverse_string.
+    # UNA acción cubre bioinfo y texto genérico.
+    # Fuera de LUT: strict=false pasa el rune tal cual;
+    # strict=true falla en RUNTIME (el rune no existe en Compile).
+    params: { lut: dna_complement, strict: false }
+
+  - id: translate_chars
+    generic: map_runes
+    description: "Reemplaza cada rune según LUT, en orden, sin revertir."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: true
+    # map_runes con LUT y dirección forward. Generaliza el
+    # mecanismo de LUT: U↔T, tablas de dominio propio.
+    # Degenera en identidad con lut: null. Mismo contrato strict.
+    params: { lut: dna_to_rna, strict: false }
+
+  - id: strip_chars
+    generic: map_runes
+    description: "Elimina los runes del set (ej: '-N ' para quitar gaps y N's)."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: false                 # un pase O(n), el lookup cuesta más
+    # map_runes con política de filtrado.
+    params: { chars: "-N " }
+
+  - id: collapse_runs
+    generic: map_runes
+    description: "Comprime corridas: 'AAAATTT' → 'AT'. El paso estándar para repetidos en tándem (STR/MSI)."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: false
+    # map_runes con estado (rune anterior).
+    # PROPIEDAD: idempotente. chars vacío ⇒ no colapsa nada (total).
+    params: { chars: "" }
+
+  - id: extract_prefix
+    generic: bound_slice
+    description: "Primeros N caracteres (con clamp: N ≥ len ⇒ string completo)."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: false
+    # Instaura la regla: las acciones de CORTE son totales.
+    params: { length: 10 }
+
+  - id: truncate
+    generic: bound_slice
+    description: "Clamp + marcador de corte. El ellipsis CUENTA dentro del límite (el límite es del output final)."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: false
+    params: { max_length: 80, ellipsis: "…", word_boundary: false }
+
+  - id: pad_to_length
+    generic: bound_slice
+    description: "Rellena hasta length (trunca si excede). HABILITADOR de Hamming: vuelve comparables datos desparejos."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: false
+    # CAVEAT documentado: el padding FABRICA matches sintéticos —
+    # el score crudo queda contaminado por columnas de relleno.
+    # Default neutral (espacio); instancias bio pasan "N" explícito.
+    params: { length: 100, char: " ", side: right }
+
+  - id: regex_replace
+    generic: regex_apply
+    description: "Sustitución RE2 (Go regexp: sin backtracking ni lookahead — limitación del motor, documentada)."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: true                  # compilar + escanear > lookup
+    # Compile valida SINTAXIS del patrón (esto sí es de contrato).
+    params: { pattern: "\\s+", replacement: " ", max_replace: 0 }
+
+  - id: redact
+    generic: regex_apply
+    description: "Masking de PII/secretos. mode mask preserva el LARGO del match: auditable sin revelar qué."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: true
+    # regex_apply con política de mask.
+    params: { pattern: "\\d{16}", mode: mask, mask_char: "█" }
+
+  - id: transcode
+    generic: codec
+    description: "Codec base64 | hex | url | html, modo encode | decode."
+    signature: { arity: unary, in: string, out: string }
+    cacheable: true
+    # ÚNICA acción con contrato de REVERSIBILIDAD:
+    # decode(encode(x)) == x garantizado. Consecuencia: decode de
+    # input inválido ⇒ error runtime ESTRICTO (decodificar a medias
+    # es silencio corrupto). Acá la totalidad sería un bug.
+    params: { codec: base64, mode: encode }
+
+  # --- BINARIAS (string, string → bool | string) ---
+  # El pipeline de pre_actions es LINEAL: una binaria no tiene
+  # lugar ahí. Viven en el catálogo como utilidades para el
+  # post-procesamiento del usuario (el output uniforme las hace
+  # consumibles) y para futuras machines que las usen.
+  # Fijar el contrato hoy sale gratis; re-agregarlo después no.
+
+  - id: contains
+    generic: scan_affix
+    description: "A contiene a B como subcadena. Aguja vacía ⇒ true (vacuidad). Total."
+    signature: { arity: binary, in: string, out: bool }
+    cacheable: false
+    params: {}
+
+  - id: return_substrings
+    generic: scan_affix
+    description: "El común más LARGO entre A y B, según mode: prefix | substring | postfix."
+    signature: { arity: binary, in: string, out: string }
+    cacheable: false
+    # (la n_fijo_comun_largo del spec original)
+    # prefix/postfix: escaneo O(n) desde cada borde.
+    # substring: DP O(len_A·len_B) — el más caro de los tres modos.
+    # Sin común ⇒ "" (acción TOTAL, no error).
+    # Empate de substring ⇒ PRIMERA ocurrencia en A (determinismo).
+    params: { mode: substring }       # substring | prefix | postfix
+
+  - id: table_merge
+    generic: positional_merge
+    description: "Merge posicional con tabla de unión: ¿qué símbolos explican a ambos? ('A'+'G'→'R')."
+    signature: { arity: binary, in: string, out: string }
+    cacheable: false
+    # iupac_merge es solo su tabla default registrada — la bio es
+    # DATO, no código. Longitudes distintas ⇒ error runtime con
+    # posición. Compile exige tabla SIMÉTRICA.
+    params: { merge_table: iupac_merge }
+
+  # --- VECTORIAL (aplica una unaria a toda una lista, por referencia) ---
+
+  - id: map_unary
+    generic: compose
+    description: "Aplica una acción unaria a todos los elementos de una lista."
+    signature: { arity: vectorial, in: string_list, out: string_list }
+    cacheable: false                 # el cache lo gestiona la acción interna
+    # compose en variante vectorial: el operador de composición
+    # convertido en acción.
+    params: { action_ref: normalize_text }
+    # Compile: la ref existe y es unaria string→string.
+
+  # --- TOKENIZADORAS (string → token_list) ---
+  #
+  # ¿Por qué tokenizar es una acción y no parte del Engine?
+  # Porque el tokenizador define CÓMO se convierte un string en
+  # los átomos que el Engine va a comparar. El Engine NUNCA ve un
+  # string completo: solo ve la secuencia de átomos.
+  #
+  # PROPIEDAD CRÍTICA DE LA FAMILIA — determinismo puro:
+  #   mismo (string, params) ⇒ mismos tokens, independiente del
+  #   orden de ejecución, workers o llamadas previas. Esta única
+  #   propiedad habilita la hashlist Y la Ley del Determinismo.
+  #   Todo tokenizador nuevo DEBE jurarla.
+  #
+  # REGLA DE POSICIÓN (validada por Compile, no es comentario):
+  #   una tokenizadora solo puede ocupar la posición TERMINAL
+  #   de la etapa string (su salida ya no es un string).
+  #   Pipeline sin tokenizadora ⇒ default tokenize_atoms(rune).
+
+  - id: tokenize_atoms
+    generic: split_by
+    description: "Divide en unidades atómicas consecutivas."
+    signature: { arity: unary, in: string, out: token_list }
+    cacheable: true
+    # split_by unidad.
+    # byte ⇒ PRECONDICIÓN ASCII: input multibyte en byte mode ⇒
+    # error runtime con índice (fail-fast; jamás fragmentos UTF-8
+    # corruptos en silencio). rune siempre seguro.
+    params: { unit: rune, skip_spaces: false }
+
+  - id: tokenize_delimiter
+    generic: split_by
+    description: "Divide por delimitador exacto (no regex)."
+    signature: { arity: unary, in: string, out: token_list }
+    cacheable: true
+    # split_by delimitador exacto.
+    # Delimitador vacío ⇒ lista vacía (NO [""]).
+    # Consecutivos ⇒ tokens vacíos preservados salvo skip_empty.
+    params: { delimiter: ",", skip_empty: false, trim_spaces: true }
+
+  - id: tokenize_ngrams
+    generic: window_tokens
+    description: "n-gramas deslizantes de caracteres."
+    signature: { arity: unary, in: string, out: token_list }
+    cacheable: true
+    # window_tokens, ventanas consecutivas (skip implícito 0).
+    # n > len ⇒ lista vacía DOCUMENTADO (es información, no error).
+    params: { n: 3, unit: rune }
+
+  - id: tokenize_skipgrams
+    generic: window_tokens
+    description: "n-gramas con hueco fijo: 'abcde' n=2 skip=1 → ac, bd, ce."
+    signature: { arity: unary, in: string, out: token_list }
+    cacheable: true
+    # window_tokens con salto fijo entre posiciones.
+    # skip=0 ⇒ degenera en tokenize_ngrams.
+    # len < (n-1)(skip+1)+1 ⇒ lista vacía.
+    params: { n: 2, skip: 1 }
+
+  - id: tokenize_regex
+    generic: regex_apply
+    description: "Tokeniza por patrón RE2. mode split (separa donde matchea) | groups (emite capture groups)."
+    signature: { arity: unary, in: string, out: token_list }
+    cacheable: true
+    # regex_apply en su política de extracción.
+    # La tokenizadora EXPRESIVA: emails, hashtags, SKUs, códigos
+    # de error en logs — cualquier patrón ES un tokenizador.
+    params: { pattern: "\\w+", mode: split }
+
+  - id: tokenize_random
+    generic: window_tokens
+    description: "n-gramas con posiciones aleatorias del original."
+    signature: { arity: unary, in: string, out: token_list }
+    cacheable: true
+    # window_tokens con posiciones elegidas por PRNG.
+    # Único tokenizador con estado ⇒ regla especial:
+    #   el PRNG deriva de (seed, input), NUNCA global. Mismo
+    #   string ⇒ mismos n-gramas, en cualquier orden y con
+    #   cualquier cantidad de workers. Sin esto la hashlist
+    #   guardaría basura y el determinismo moriría.
+    # cacheable ⇒ seed OBLIGATORIA (Compile).
+    # sin_reemplazo + n > len ⇒ error runtime (pediste más de lo que hay).
+    params: { n: 3, count: 10, with_replacement: true, seed: 42, unit: rune }
+
+  # --- POST-TOKEN (token_list → token_list) ---
+  # La etapa que la regla de caminata habilita entre la
+  # tokenizadora y el histograma.
+
+  - id: sort_tokens
+    generic: list_ops
+    description: "Orden lexicográfico (asc | desc)."
+    signature: { arity: unary, in: token_list, out: token_list }
+    cacheable: false
+    params: { order: asc }
+
+  - id: dedupe_tokens
+    generic: list_ops
+    description: "Únicos preservando PRIMERA ocurrencia."
+    signature: { arity: unary, in: token_list, out: token_list }
+    cacheable: true
+    # sort + dedupe = firma canónica tolerante al orden
+    # (el fingerprint de OpenRefine, COMPUESTO, no codificado).
+    params: {}
+
+  # --- TERMINAL DE HISTOGRAMA (token_list → histogram) ---
+  #
+  # ¿Por qué un kind nuevo? Porque map[token]conteo NO es
+  # token_list: pierde orden, gana frecuencia. Y esa extensión
+  # revela toda una familia de engines: los de conjunto.
+  # Segunda posición terminal posible: solo después de una
+  # tokenizadora, y sin sucesores.
+
+  - id: token_frequency
+    generic: aggregate_tokens
+    description: "Convierte SECUENCIA en BOLSA: agrega la lista en token→conteo. Primera acción no-inyectiva del catálogo."
+    signature: { arity: unary, in: token_list, out: histogram }
+    cacheable: true                  # el histograma de un string se
+                                     # computa 1 vez y alimenta N×M pares
+    # Orden de aplicación FIJO: contar → filtrar → truncar.
+    # binary: true ⇒ todo conteo = 1 ⇒ SET puro (jaccard clásico).
+    # min_count filtra ruido; top_n = perfiles ("el minhash del pobre").
+    params: { binary: false, min_count: 1, top_n: 0 }
+
+# ================================================================
+# SECCIÓN 4: ENGINES (El Núcleo Genérico)
+# ================================================================
+#
+# Un Engine es una estructura parametrizada por un tipo T.
+# No sabe qué es T, solo que es el tipo de los átomos que compara.
+# Su lógica interna está escrita en términos de T:
+#   - Recibe dos slices de T: a []T, b []T.
+#   - Para comparar dos átomos (a[i] y b[j]) NO usa una operación
+#     fija: usa un ATOM SCORER inyectado al construir el Engine.
+#
+#   AtomScorer: (a, b T) → float64
+#     - función matemática (|a-b|)
+#     - consulta a una MATRIZ (BLOSUM[a][b])      ← tabla YAML
+#     - comparación booleana (a == b ? 1 : 0)
+#     - wildcard de ambigüedad (N empata con todo) ← tabla YAML
+#
+# PASOS DE AGREGACIÓN — NIVEL 1 (INTRA-PAR, vive en el Engine):
+# ----------------------------------------------------------------
+# Cómo una colección de métricas ATÓMICAS se vuelve UN score.
+# Este es el primer nivel de agregación del sistema; el segundo
+# (inter-par) vive en las Machines (ver SECCIÓN 5.1).
+#
+#   1. MÉTRICA ATÓMICA:  atom_scorer(a[i], b[j]) → float64
+#      Una comparación por par de átomos. Nada más chico existe.
+#
+#   2. AGREGACIÓN INTRA-PAR: cómo se combinan las métricas
+#      atómicas en un solo número. Dos formas, según el template:
+#        · weight_fn (template positional): ponderación DIRECTA
+#          de las comparaciones columna a columna
+#          (sum | mean | max). Hamming: sum de diferencias;
+#          hamming_ambiguo: mean de matches.
+#        · DP (templates edit_distance | dp_align): la agregación
+#          es un problema de OPTIMIZACIÓN — el score es la MEJOR
+#          descomposición posible del par en operaciones
+#          (insert/delete/substitute; match/mismatch/gap). La
+#          sumatoria existe, pero sobre la secuencia de decisiones
+#          óptima, no sobre columnas fijas.
+#
+#   3. SCORE CRUDO del par: float64. Lo ÚNICO que sale del engine
+#      (los aligners agregan la Alignment con gaps y posiciones,
+#      para sus dos consumidoras: consensus y diff).
+#
+# TEMPLATES (algoritmos genéricos, registrados como componentes):
+#   edit_distance  costos ins/del/sub inyectables; sub = atom scorer
+#   dp_align       scoring = atom scorer + gap; scope global | local
+#   positional     comparación por columna + weight fn (sum|mean|max)
+#
+# La respuesta arquitectónica a la pregunta del spec original
+# ("¿Si 'N' empata con 'A'?") es: la ambigüedad es una TABLA
+# (iupac_wildcard) parametrizando un template, no lógica del
+# engine. Lo específico del dominio es dato; el código es genérico.
+#
+# CONTRATO DE REGISTRO (todo engine, built-in o plugin):
+#   DEBE declarar:  id · input_kind · score_kind · compare
+#   OPCIONAL:       normalizer (habilita norm_score: true)
+#   PRECONDICIONES declarativas (ej: equal_length) ⇒ sus
+#                   violaciones se clasifican solas como error
+#                   runtime de DATO con (i,j).
+#   NO PUEDE verificar Compile: que score_kind diga la verdad,
+#   que normalizer respete [0,1]. Obligación del AUTOR, cubierta
+#   por Verify (casos dorados: (a, b, params) → (raw, norm)).
+#
+# TRES CAPAS DE EXTENSIÓN:
+#   1. PARAMETRIZAR  YAML: params, variantes sobre templates,
+#                    instancias. Cero Go.
+#   2. COMPONER      pipelines, variants, tablas, composición
+#                    declarada (slugify sobre normalize).
+#   3. IMPLEMENTAR   Go: kinds, actions, engines (via templates
+#                    con AtomScorer — o algoritmo directo),
+#                    machines.
+#
+# En este catálogo:
+#   - `algorithm:` ⇒ implementación de referencia del Registry.
+#   - `template:`  ⇒ VARIANTE construida acá, en YAML (capa 1).
+#   Ambas comparten idéntico contrato de registro. La lista es
+#   ABIERTA: es lo que la lib garantiza, no el techo.
+
+engines:
+  # --- Engines de SECUENCIA (input: token_list) ---
+
+  - id: levenshtein_standard
+    algorithm: levenshtein             # template: edit_distance
+    input: token_list
+    score_kind: distance
+    normalizer: one_minus_over_max_len  # norm = 1 - d/max(len)
+    description: "Distancia de edición: insertar, borrar, sustituir."
+    # Agregación intra-par: DP (la mejor descomposición en operaciones).
+    params: { cost_insert: 1, cost_delete: 1, cost_substitute: 2 }
+
+  - id: jaro_winkler_loose
+    algorithm: jaro_winkler            # algoritmo directo, sin template
+    input: token_list
+    score_kind: similarity
+    normalizer: identity               # ya vive en [0,1]
+    description: "Similitud con bonus de prefijo; cadenas cortas con transposiciones."
+    params: { prefix_weight: 0.1 }
+
+  - id: hamming_strict
+    algorithm: hamming                 # template: positional
+    input: token_list
+    score_kind: distance
+    normalizer: one_minus_over_len
+    description: "Comparación posición a posición. PRECONDICIÓN declarada: equal_length."
+    # Agregación intra-par: weight_fn sum sobre las métricas atómicas.
+    # Violación de la precondición ⇒ error runtime del par con (i,j):
+    # es dato, no spec. Se reporta honesto, no se padea ni trunca.
+    params: {}
+
+  - id: needleman_wunsch
+    algorithm: needleman_wunsch        # template: dp_align, global
+    input: token_list
+    kind: aligner                      # implementa Aligner, NO Metric
+    score_kind: similarity
+    description: "Alineamiento global. Lo consumen consensus y diff."
+    # Agregación intra-par: DP + expone la Alignment (gaps/posiciones).
+    params: { match: 1, mismatch: -1, gap: -2 }
+
+  # --- Engines de CONJUNTO (input: histogram) ---
+  # La familia que habilita token_frequency. Regla de oro: el kind
+  # terminal del pipeline determina la familia. Las Machines no
+  # cambian una línea.
+  # Agregación intra-par de esta familia: operaciones de conjuntos
+  # y conteos (intersección, unión, producto punto) — las métricas
+  # "atómicas" son los conteos por token, agregadas por la fórmula.
+
+  - id: jaccard
+    input: histogram
+    score_kind: similarity
+    normalizer: identity
+    description: "|A∩B|/|A∪B|. Con binary:true es la forma clásica; con conteos es jaccard ponderado (warning en Compile)."
+    params: {}
+
+  - id: cosine
+    input: histogram
+    score_kind: similarity
+    normalizer: identity
+    description: "Producto punto normalizado. Pesa frecuencia: EL estándar para perfiles de n-gramas."
+    params: {}
+
+  - id: containment
+    input: histogram
+    score_kind: similarity
+    normalizer: identity
+    description: "|mask∩base|/|mask|. ¿Qué fracción de la mask está contenida en la base? ÚNICO asimétrico (documentado; la dirección la fijan las machines)."
+    params: {}
+
+  # v1.1: overlap (|A∩B|/min), bray_curtis (distancia ecológica)
+
+  # --- VARIANTES (capa 1: YAML puro, sin Go nuevo) ---
+
+  - id: hamming_ambiguo
+    template: positional
+    input: token_list
+    score_kind: similarity             # override: cuenta matches
+    normalizer: identity               # weight mean ⇒ ya en [0,1]
+    description: "Hamming contando N como match con cualquier base. La ambigüedad ES una tabla."
+    # Agregación intra-par: weight_fn MEAN sobre atom_scorer iupac_wildcard.
+    params: { atom_scorer: iupac_wildcard, weight: mean }
+
+  - id: nw_blosum62
+    template: dp_align
+    input: token_list
+    description: "Alineamiento global con matriz BLOSUM62."
+    # Agregación intra-par: DP con atom_scorer = tabla blosum62.
+    params: { atom_scorer: blosum62, gap: -11, scope: global }
+    # SIN normalizer ⇒ norm_score: true se rechaza en Compile.
+    # Honesto: los scores de alineamiento son no acotados.
+
+  - id: sw_local
+    template: dp_align
+    input: token_list
+    score_kind: similarity
+    description: "Smith-Waterman como variante del mismo template."
+    params: { scope: local, atom_scorer: match_mismatch, match: 2, mismatch: -1, gap: -1 }
+
+# ================================================================
+# SECCIÓN 5: MACHINES (El Orquestador de Agregación)
+# ================================================================
+#
+# 5.0 EL CONTRATO DE ENTRADA: SIEMPRE HAY BASE Y MASK
+# ---------------------------------------------------
+# Machine(base: []string, mask: []string) → Output
+#
+#   mask = lo que se compara: las queries. Se proyecta sobre la
+#          base. Sus índices son a_idx en el output.
+#   base = contra lo que se compara: las referencias. Sus índices
+#          son b_idx; sus variantes, el campo variant.
+#
+#   · AMBAS listas pueden tener tamaño 1. Azúcar sintáctica:
+#     un string S es válido donde se espera []string y equivale
+#     a [S] (base de un solo string = caso canónico del spec).
+#     Bases de tamaño 1: el ancla de un consenso, la referencia
+#     larga que find_windows recorre por ventanas, la única
+#     secuencia contra la que se alinea todo.
+#     Masks de tamaño 1: una query contra toda la base.
+#   · Machines de UNA lista (cluster, group): mask y base reciben
+#     la MISMA lista (si la instancia omite el pipeline de base,
+#     base := mask). La diagonal JAMÁS se evalúa.
+#   · Consistencia universal: a_idx SIEMPRE indexa mask, b_idx
+#     SIEMPRE indexa base (original, sin variantes), variant
+#     indexa las variantes de base.
+#
+# 5.1 LOS PASOS DE AGREGACIÓN (de métrica atómica a índice agregado)
+# ---------------------------------------------------
+# El sistema tiene DOS niveles de agregación encadenados:
+#
+#   NIVEL 1 — INTRA-PAR (vive en el Engine; SECCIÓN 4):
+#     métricas atómicas → weight_fn | DP → score CRUDO del par
+#
+#   NIVEL 2 — INTER-PAR (vive en la Machine):
+#     scores por par → política de reducción → ÍNDICES agregados
+#
+# Las 6 FASES del genérico Machine (TODAS las machines las recorren;
+# lo que cambia entre unas y otras son las decisiones de cada fase):
+#
+#   F1 ENTRADA       base, mask (≥ 1 elemento; string = lista de 1)
+#   F2 PREPROCESAR   pipelines mask/base → tokens/histogramas;
+#                    variantes de base (identity, reverse_complement...)
+#   F3 PARES         qué pares se materializan:
+#                      matriz completa | por fila (lazy) | triángulo
+#                      (self-comparison) | ventanas de base | por par
+#   F4 SCORE         Scorer.Compare(par) — ejecuta el Nivel 1
+#   F5 REDUCCIÓN     la POLÍTICA que define a la machine (ver 5.2)
+#   F6 SALIDA        desempates fijos + orden canónico + índices
+#
+#   Ejemplo concreto (select_top_k):
+#     F3 matriz |mask| × (|base|·|variantes|)
+#     F4 score por celda (Nivel 1 adentro de cada una)
+#     F5 por cada fila: heap de tamaño k por Rank
+#     F6 sort (a_idx, rank) → data: [{a_idx, b_idx, variant, score}]
+#     El "índice agregado" final SON los índices: la machine
+#     devuelve POSICIONES trazables, nunca strings copiados.
+#
+# 5.2 LAS POLÍTICAS DE REDUCCIÓN (el corazón de cada machine)
+# ---------------------------------------------------
+#   por FILA      cada fila de la matriz se reduce INDEPENDIENTE:
+#                 sin efectos cruzados → paralelismo por fila gratis.
+#                 · top_k:    heap size-k por Rank
+#                 · threshold: filtro Pass(celda)
+#                 · anti_join: reducción booleana ("¿algún Pass?")
+#                              + proyección del mejor score intentado
+#   GLOBAL        TODOS los pares compiten juntos: orden total por
+#                 Rank y recorrido con estado compartido
+#                 (exclusión mutua de índices) → greedy_pairing
+#   INCREMENTAL   no hay matriz: cada elemento llega y se compara
+#                 contra ESTADO ACUMULADO (los líderes) → cluster;
+#                 secuencial por contrato
+#   POR PAR       el par produce ESTRUCTURA, no solo score:
+#                 · alignment → votación posicional (consensus)
+#                 · ventanas → hits con position (find_windows)
+#   POR CLAVE     sin métricas: la salida de una action ES la clave
+#                 de grupo (hash O(N)) → group_exact
+#
+#   Desempate UNIVERSAL: (rank, b_idx, variant) — sin esto,
+#   workers > 1 puede elegir ganadores distintos con scores
+#   idénticos y muere la Ley del Determinismo.
+#
+# 5.3 GENÉRICOS DE MACHINE (plantillas públicas — Ley de Simetría)
+# ---------------------------------------------------
+# Igual que los engines instancian templates (SECCIÓN 4) y las
+# actions instancian genéricos (SECCIÓN 3), cada machine del
+# catálogo es instancia de un genérico documentado. El punto de
+# variación de cada genérico es la política de F5 (y la forma de
+# F3). El usuario crea machines nuevas en Go implementando
+# Run(ctx, Request) — o reusa las que existen, que son E-agnósticas.
+#
+#   matrix_reduce      F3 matriz completa, F5 reducción por FILA
+#                      → select_top_k, select_bottom_k,
+#                        filter_by_threshold, filter_unmatched
+#   global_reduce      F5 orden total + selección con exclusión
+#                      mutua → greedy_pairing
+#   leader_pass        F3 incremental, F5 acumulación secuencial
+#                      → cluster_by_leader (v1.1: cluster_transitive,
+#                        con uniones serializadas tras comparar en ∥)
+#   window_scan        F3 ventanas sobre cada base, F5 hits con
+#                      position → find_windows
+#   pair_align_reduce  F4 aligner, F5 reducción posicional del par
+#                      → consensus_pairwise (v1.1: consensus_multiread
+#                      con ancla, ordered_diff publicando el script)
+#   key_hash           sin engine, F5 agrupación por clave
+#                      → group_exact
+#   (v1.1) knn_reduce  top-k + votación de grupos → knn_vote
+#   (v1.1) sym_reduce  triángulo superior (self, simétrica)
+#                      → elect_medoid
+#
+# Las Machines NO saben: qué tipo es T, qué algoritmo usa el
+# Engine, cómo se convirtió el string en átomos.
+# Las Machines SÍ saben: que hay SIEMPRE base y mask, que el
+# Scorer ordena (Rank) y filtra (Pass), que deben aplicar su
+# política de reducción y devolver índices con scores crudos.
+#
+# EJE `requires` (lo único que la machine sabe del engine):
+#   none    no toca el Scorer (group_exact)
+#   metric  cualquier engine métrico, de cualquier kind
+#   aligner solo engines kind: aligner (consensus, diff)
+#
+# PARALELISMO (perfiles declarados, uno por genérico):
+#   fila        cada goroutine escribe su fila; cero estado compartido
+#   por par     cada job escribe una celda pre-asignada
+#   mixto       matriz ∥ + reducción secuencial (global, transitive)
+#   secuencial  por contrato (leader: cada decisión depende de las
+#               anteriores). workers>1 ⇒ warning en Compile
+#               (degrada, no corrompe).
+
+machines:
+  - id: select_top_k
+    template: matrix_reduce
+    description: "Por cada mask, los N mejores matches en base. Selección independiente por fila."
+    requires: metric
+    aggregation: top_k
+    default_params: { limit: 1, norm_score: true, all_values: false }
+    # all_values: true ⇒ matriz completa (orden (a_idx, b_idx,
+    # variant)), k ignorado. limit > |base| ⇒ todos, rankeados.
+    # Base vacía ⇒ data vacía (respuesta válida, no error).
+
+  - id: select_bottom_k
+    template: matrix_reduce
+    description: "Por cada mask, los N peores matches (más distantes)."
+    requires: metric
+    aggregation: bottom_k
+    default_params: { limit: 3, norm_score: true, all_values: false }
+
+  - id: filter_by_threshold
+    template: matrix_reduce
+    description: "TODOS los pares que pasan el umbral. SIN tope por fila (0 a M por mask): la diferencia con top_k."
+    requires: metric
+    aggregation: threshold
+    default_params: { threshold: 0.8, norm_score: true, all_values: false }
+    # Umbral en espacio normalizado ⇒ Compile exige ∈ [0,1].
+    # En espacio crudo ⇒ sin validación (dominio del engine).
+
+  - id: greedy_pairing
+    template: global_reduce
+    description: "Pares 1:1 SIN reuso ni de mask ni de base. Matching bipartito voraz: record linkage, asignación primer-plantilla."
+    requires: metric
+    aggregation: pairing
+    default_params: { threshold: 0.0, norm_score: true, workers: -1 }
+    # La ÚNICA machine con restricción GLOBAL (cruza filas):
+    # todos los pares ordenados por Rank y recorridos greedy.
+    # Masks sin pareja quedan fuera (detectarlas es trabajo de
+    # filter_unmatched — separación de concerns, no omisión).
+
+  - id: filter_unmatched
+    template: matrix_reduce
+    description: "Anti-join: masks SIN ningún match en base que pase el umbral. Reads que no mapean, registros sin contraparte, detección de novedad."
+    requires: metric
+    aggregation: anti_join
+    default_params: { threshold: 0.7, norm_score: true }
+    # Output por huérfana: b_idx = -1 (centinela documentado),
+    # score = MEJOR score intentado. "Qué tan cerca quedó de
+    # entrar" es el dato de oro del QA de ETLs.
+
+  - id: find_windows
+    template: window_scan
+    description: "Hits aproximados de mask DENTRO de base: ventana deslizante con cualquier engine."
+    requires: metric
+    aggregation: windows
+    default_params: { window: auto, stride: 1, threshold: 0.9, norm_score: true }
+    # window: auto = max len(mask). El tokenizador de base se
+    # aplica POR VENTANA — ahí brilla la hashlist: la misma
+    # ventana recorre N masks. El caso canónico de base de
+    # tamaño 1: una referencia larga.
+    # Output agrega campo `position` (offset de la ventana).
+    # Hits solapados permitidos; stride controla densidad.
+
+  - id: group_exact
+    template: key_hash
+    description: "Grupos por CLAVE EXACTA (tabla hash, O(N)). GROUP BY clave transformada: dedup canónico barato."
+    requires: none                     # SIN engine: no toca el Scorer
+    aggregation: group
+    key_action: slugify                # la salida de esta unaria ES la clave
+    # Compile: key_action existe y es unaria string→string.
+    # vs cluster: lo obvio por hash (O(N), igualdad); lo difuso
+    # por score (O(N·C)). Coexisten.
+    # Output: cada elemento apunta a su representante; quien se
+    # auto-apunta fundó grupo. score/norm = NaN (serializa null).
+
+  - id: cluster_by_leader
+    template: leader_pass
+    description: "Clustering greedy por líderes: me uno al primer líder compatible. Determinista: depende solo del orden de entrada."
+    requires: metric
+    aggregation: cluster
+    default_params: { threshold: 0.95, norm_score: true }
+    # mask == base (misma lista; diagonal ignorada).
+    # SECUENCIAL por contrato (cada decisión depende de las
+    # anteriores). Output: cada elemento apunta al índice de su
+    # líder; con eso se reconstruyen los clusters SIN copiar strings.
+
+  - id: consensus_pairwise
+    template: pair_align_reduce
+    description: "Alinea mask vs base y genera consenso por votación posicional. Corregir pares, detectar quimeras. Base de tamaño 1 = caso canónico."
+    requires: aligner
+    aggregation: consensus
+    default_params: { min_frequency: 0.6, ambiguity_char: N }
+    # Reglas de votación: el gap NO vota; empate ⇒ primer símbolo
+    # en orden fijo (determinismo); sin mayoría ⇒ carácter de
+    # ambigüedad. Score = alignment score del par.
+    # value = string consenso (PRODUCTO: única excepción al no-copiar).
+
+  # --- v1.1 ---
+  # cluster_transitive   template leader_pass con uniones:
+  #                      A~B y B~C ⇒ A,C juntos (union-find).
+  #                      No depende del orden; perfil mixto
+  #                      (comparaciones ∥ + uniones seriales).
+  #                      Semántica DISTINTA de leader, no un modo.
+  # consensus_multiread  template pair_align_reduce con ancla:
+  #                      TODAS las masks alineadas a UNA base de
+  #                      tamaño 1 (la ancla: base, o primera mask,
+  #                      o best = elect_medoid). min_frequency gana
+  #                      poder estadístico real (>0.5). UN consenso
+  #                      global, no uno por par.
+  # knn_vote             template knn_reduce: group_action (unaria
+  #                      string→string aplicada a la BASE) define
+  #                      las clases; top-k vecinos de cada mask
+  #                      votan; empate ⇒ group key lexicográfico
+  #                      menor. value = clase, norm = fracción de
+  #                      votos. Total: sin mayoría ⇒ value = "".
+  # ordered_diff         template pair_align_reduce que PUBLICA lo
+  #                      que consensus consume: edit script M|S|I|D.
+  #                      Insert ⇒ a_idx = -1; Delete ⇒ b_idx = -1.
+  #                      group_runs comprime corridas. Diff de
+  #                      documentos = tokenize_delimiter("\n").
+  # elect_medoid         template sym_reduce: elige el elemento de
+  #                      similitud media máxima. ELIGE uno existente
+  #                      (el consenso CONSTRUYE uno nuevo). Matriz
+  #                      simétrica: solo triángulo superior.
+
+# ================================================================
+# SECCIÓN 6: INSTANCIAS CONCRETAS (recipes de referencia)
+# ================================================================
+#
+# Aquí unimos las piezas. Estas instancias son las que se ejecutan
+# con:
+#   stringcraft.Execute(ctx, "id_de_instancia", mask, base)
+#
+# Una instancia declara:
+#   - machine: lógica de agregación
+#   - engine:  motor de cálculo (omitido si requires: none)
+#   - pre_actions: pipelines SEPARADOS por lado:
+#       mask: [accion...] → tokenizadora [→ post-token] [→ frequency]
+#       base: idem (omitido ⇒ base := mask, misma lista)
+#       base_variants: [identity, {action, params}...]
+#   - params: override de los default_params de la machine.
+#
+# Sintaxis de refs: "string" (action con params default) o
+# { action: ..., params: {...} } (parametrizada) — mismo
+# mecanismo en pre_actions y base_variants.
+#
+# El breadth ES el argumento: bio y general, mismo mecanismo.
+
+instances:
+  # --- BIO ---
+
+  - id: both_strand_dna_search
+    description: "Mask vs base + reverse complement: búsqueda en ambas hebras."
+    machine: select_top_k
+    engine: levenshtein_standard
+    pre_actions:
+      mask: [normalize_text, tokenize_atoms]
+      base: [normalize_text, tokenize_atoms]
+      base_variants:
+        - identity
+        - { action: reverse_complement, params: { lut: dna_complement } }
+    params: { limit: 1, norm_score: true, workers: -1 }
+
+  - id: kmer_spectrum_cluster
+    description: "Clustering por espectro de k-mers (sets). El 'hist by kmers' como recipe: ngrams + frequency + jaccard."
+    machine: cluster_by_leader
+    engine: jaccard
+    pre_actions:
+      mask: [normalize_text,
+             { action: tokenize_ngrams, params: { n: 21, unit: byte } },
+             { action: token_frequency, params: { binary: true } }]
+      # base omitido ⇒ base := mask (self-comparison)
+    params: { threshold: 0.9, norm_score: true }
+
+  - id: primer_site_fuzzy
+    description: "Sitios de unión aproximados dentro de una referencia larga (tolerancia a errores). Base de tamaño 1."
+    machine: find_windows
+    engine: levenshtein_standard
+    pre_actions:
+      mask: [normalize_text, tokenize_atoms]
+      base: [normalize_text, tokenize_atoms]
+    params: { window: auto, stride: 1, threshold: 0.9, norm_score: true }
+
+  - id: dedup_reads_ambiguos
+    description: "Clusters de reads contando N como match. Cero Go nuevo: variante YAML + tabla."
+    machine: cluster_by_leader
+    engine: hamming_ambiguo
+    pre_actions:
+      mask: [normalize_text, { action: tokenize_atoms, params: { unit: byte } }]
+    params: { threshold: 0.95, norm_score: true }
+
+  - id: align_blosum
+    description: "Alineamiento global con BLOSUM62 (matriz como tabla)."
+    machine: consensus_pairwise
+    engine: nw_blosum62
+    pre_actions:
+      mask: [normalize_text, tokenize_atoms]
+      base: [normalize_text, tokenize_atoms]
+    params: { min_frequency: 0.6 }
+
+  # --- GENERAL ---
+
+  - id: fuzzy_search
+    description: "Candidatos con Jaro-Winkler normalizado >= 0.7. Fuzzy matching / erratas."
+    machine: filter_by_threshold
+    engine: jaro_winkler_loose
+    pre_actions:
+      mask: [normalize_text, tokenize_atoms]
+      base: [normalize_text, tokenize_atoms]
+    params: { threshold: 0.7, norm_score: true }
+
+  - id: doc_similarity_tf
+    description: "Documentos similares por frecuencia de palabras (TF + cosine)."
+    machine: select_top_k
+    engine: cosine
+    pre_actions:
+      mask: [normalize_text, { action: tokenize_delimiter, params: { delimiter: " " } }, token_frequency]
+      base: [normalize_text, { action: tokenize_delimiter, params: { delimiter: " " } }, token_frequency]
+    params: { limit: 5, norm_score: true }
+
+  - id: entity_set_overlap
+    description: "Similitud por conjuntos de hashtags/SKUs/códigos (regex + set + jaccard)."
+    machine: filter_by_threshold
+    engine: jaccard
+    pre_actions:
+      mask: [normalize_text,
+             { action: tokenize_regex, params: { pattern: '#\\w+', mode: groups } },
+             { action: token_frequency, params: { binary: true } }]
+      base: [normalize_text,
+             { action: tokenize_regex, params: { pattern: '#\\w+', mode: groups } },
+             { action: token_frequency, params: { binary: true } }]
+    params: { threshold: 0.3, norm_score: true }
+
+  - id: record_linkage
+    description: "Emparejamiento 1:1 entre dos fuentes, sin reuso. El caso greedy_pairing."
+    machine: greedy_pairing
+    engine: jaro_winkler_loose
+    pre_actions:
+      mask: [normalize_text, tokenize_atoms]
+      base: [normalize_text, tokenize_atoms]
+    params: { threshold: 0.85, norm_score: true, workers: -1 }
+
+  - id: orphan_detection
+    description: "Anti-join: registros sin contraparte + qué tan cerca quedaron de entrar."
+    machine: filter_unmatched
+    engine: jaro_winkler_loose
+    pre_actions:
+      mask: [normalize_text, tokenize_atoms]
+      base: [normalize_text, tokenize_atoms]
+    params: { threshold: 0.7, norm_score: true }
+
+  - id: canonical_dedup
+    description: "Dedup por clave canónica (slug): mismo producto con acentos/casing distintos. O(N), sin engine."
+    machine: group_exact
+    key_action: slugify
+
+  # --- DEMO DE EXTENSIÓN (requiere plugin; NO es core) ---
+  #
+  # - id: semantic_search
+  #   machine: select_top_k
+  #   engine: cosine_vec          # plugin: kind float_vec + embed
+  #   pre_actions:
+  #     mask: [normalize_text, embed]
+  #     base: [normalize_text, embed]
+  #   params: { limit: 5, norm_score: true }
+  #
+  # Tres propiedades GRATIS (ya pagadas por la arquitectura):
+  #   1. Funciona con todas las machines metric sin tocar nada.
+  #   2. La hashlist deduplica llamadas al modelo — el caso más
+  #      caro imaginable de "operación costosa" ya estaba resuelto.
+  #   3. Output contract idéntico.
+  # Búsqueda semántica como RECIPE: el argumento definitivo de
+  # que esto es tooling, no una lib de bioinfo.
+
+# ================================================================
+# SECCIÓN 7: SALIDA, VALIDACIÓN Y EJECUCIÓN
+# ================================================================
+#
+# OUTPUT (contrato único para TODAS las machines):
+#
+# {
+#   "data": [
+#     { "a_idx": 0, "b_idx": 2, "variant": 1,
+#       "score": 3.0,              # crudo, SIEMPRE presente
+#       "norm": 0.85,              # solo si norm_score: true
+#       "value": "...",            # PRODUCTO de la machine
+#                                 # (consenso, group key, edit script)
+#       "position": 42 }           # solo find_windows
+#   ],
+#   "meta": {
+#     "instance": "both_strand_dna_search",
+#     "machine": "select_top_k",
+#     "engine": "levenshtein_standard",
+#     "duration_ms": 1.2,
+#     "n_mask": 10, "n_base": 500 }
+# }
+#
+# Convenciones:
+#   - a_idx SIEMPRE indexa mask; b_idx SIEMPRE indexa base
+#     (original, sin variantes); variant indexa las variantes de base
+#   - centinela -1 = índice ausente (filter_unmatched, ordered_diff)
+#   - score/norm NaN ⇒ serializa a null (group_exact: no hay score)
+#   - meta NO embebe los arrays de entrada: solo counts
+#   - La uniformidad permite pipelines de post-procesamiento sin
+#     importar qué instancia se usó.
+#
+# VALIDACIÓN — TRES CAPAS:
+#
+# COMPILE (estructura; se valida UNA vez, al cargar):
+#   - firmas encadenables de pre_actions (out[i] == in[i+1])
+#   - tokenizadora en posición terminal; frequency terminal
+#   - kind terminal == engine.input_kind
+#   - referencias existen: actions, engines, tablas, templates,
+#     genéricos, key_action, action_ref, base_variants
+#   - bounds: limit ≥ 1, threshold ∈ [0,1] (espacio norm),
+#     n ≥ 1, count ≥ 1, length ≥ 1, max_length ≥ 1
+#   - sintaxis RE2 de patterns
+#   - tablas simétricas cuando el consumidor las exige (table_merge)
+#   - norm_score: true sin normalizer ⇒ RECHAZO
+#   - tokenize_random cacheable sin seed ⇒ RECHAZO
+#   - workers > 1 en machine secuencial ⇒ WARNING (degrada, no corrompe)
+#   - drift-check: manifest ↔ Registry (la doc que miente es
+#     error de carga, no bug tardío)
+#
+# RUNTIME (dato; SIEMPRE con contexto (i,j)):
+#   - strict LUT: rune fuera de tabla
+#   - byte mode: input no-ASCII
+#   - hamming: len(a) != len(b) (precondición declarada)
+#   - tokenize_random sin reemplazo: n > len
+#   - transcode decode: input inválido (contrato reversible)
+#
+# VERIFY (comportamiento; casos dorados del autor):
+#   - (input_a, input_b, params) → (raw esperado, norm esperado)
+#   - ÚNICA capa que detecta un score_kind o normalizer que mienten
+#   - Built-ins: obligatoria en CI. Plugins: recomendada.
+#
+# EJECUCIÓN:
+#   Execute(ctx, instance, mask, base) — mask y base aceptan
+#   []string o string (azúcar: un string = lista de tamaño 1).
+#   workers: 0 | 1   secuencial (dev, dummy-datasets)
+#            -1      NumCPU
+#            N       pool de N
+#   El default viene de la instancia; WithWorkers(n) lo pisa por
+#   llamada. El contrato: workers 1 y N producen output bit-idéntico
+#   (desempates fijos, PRNG derivado de (seed, input), orden de
+#   salida fijo independiente del cómputo).
+#
+# CACHE (hashlist):
+#   Scope por Execute — nace y muere con la llamada.
+#   Key = actionID + hash(params). Thread-safe.
+# =====================================================================
