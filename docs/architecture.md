@@ -11,9 +11,11 @@ El módulo es pequeño: un paquete `stringcraft` con archivos por tema, un paque
 | `execute.go` | `Execute`, `ExecuteSeq`, inyección del `Mapper`, orden canónico de salida |
 | `map.go` | `Map` con `errgroup.WithContext`/`SetLimit`, `Limits` |
 | `compose.go` | `RunSerial`, `Serial`, `Parallel`, `ChunkParallel`, `Chunked`, `KmerChunks` |
+| `textio.go` | Lector de texto plano (`Record`, `ParseText`, `TextSeq`) y writers de `Output` (`WriteText` TSV, `WriteJSON`) |
 | `catalog.go` | Tabla (`BLOSUM62`), 6 actions, 6 engines, 5 machines, 6 instancias, `buildMatrix` on-demand con `ScoreKind` |
 | `algo/algo.go` | Funciones puras: normalize, tokenize, classify, JW, Hamming, Jaccard, DP, consenso |
 | `v1_test.go` | 22 tests sobre la API pública y los algoritmos |
+| `textio_test.go` | Tests del lector/writers: CRLF, líneas largas, UTF-8 inválido, golden TSV/JSON, end-to-end archivo→Execute |
 
 ## Flujo de una llamada
 

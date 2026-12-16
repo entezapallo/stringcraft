@@ -171,24 +171,26 @@ func (m *ScoreMatrix) At(a, b int) (PairResult, error) {
 
 // OutputItem: contrato uniforme de salida de las machines.
 type OutputItem struct {
-	AIdx, BIdx, Variant int
-	Score               float64
-	Norm                *float64 `json:"norm,omitempty"`
-	Value               string   `json:"value,omitempty"`
-	Position            *int     `json:"position,omitempty"`
+	AIdx     int      `json:"a_idx"`
+	BIdx     int      `json:"b_idx"`
+	Variant  int      `json:"variant"`
+	Score    float64  `json:"score"`
+	Norm     *float64 `json:"norm,omitempty"`
+	Value    string   `json:"value,omitempty"`
+	Position *int     `json:"position,omitempty"`
 }
 
 type Output struct {
-	Data []OutputItem
-	Meta OutputMeta
+	Data []OutputItem `json:"data"`
+	Meta OutputMeta   `json:"meta"`
 }
 
 type OutputMeta struct {
-	Instance string
-	Machine  string
-	Engine   string
-	NMask    int
-	NBase    int
+	Instance string `json:"instance"`
+	Machine  string `json:"machine"`
+	Engine   string `json:"engine"`
+	NMask    int    `json:"n_mask"`
+	NBase    int    `json:"n_base"`
 }
 
 // Signature declara los kinds que una action consume y produce.
